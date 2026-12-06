@@ -1,0 +1,230 @@
+"""
+AI Orchestra — «آیا این یک قاعده است یا یک نظر؟»
+================================================
+تمام گزاره‌های زیر از Knowledge Store واقعیِ تولید آمده‌اند، نه از
+تخیل. فیلتر قبلی روی کلماتی مثل «needs» و «اشتباه» کار می‌کرد، پس
+جمله‌های **توصیفی** را هم قاعده حساب می‌کرد.
+
+یک قاعده می‌گوید **چه کاری بکن**. یک نظر می‌گوید **خروجی چطور بود**.
+دومی وارد prompt که شود، توکن می‌خورد و هیچ رفتاری را عوض نمی‌کند —
+و بدتر، شبیه یادگیری به نظر می‌رسد.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from orchestra_core.knowledge import (  # noqa: E402
+    KnowledgeExtractor, KnowledgeStore, is_rule, rule_problem,
+)
+
+
+# گزاره‌هایی که سیستم ساخت و **نباید** می‌ساخت — از داده‌ی واقعی
+NOT_RULES = [
+    "Correct capability mapping, excellent creative writing, but needs "
+    "structural refinement for pipeline consumption",
+    "A simulation worker needs the interaction graph:",
+    "سند فنی عالی، ولی خروجی اشتباه capability",
+    "سند کارگردانی صدا فوق‌العاده، ولی دوباره خروجی اشتباه capability",
+    "تکرار محتوا (Duplication)",
+    "Overall score: 8.5/10 — strong structure",
+    "⚠ needs review — 3 corrections could not be turned into a rule",
+]
+
+# دور دوم: این ده تا از فیلتر نسخه‌ی اول رد شدند چون جایی در جمله
+# «must / should / باید» داشتند. همه‌شان **درباره‌ی سیستم** حرف می‌زنند،
+# نه به Worker دستور می‌دهند — و هیچ‌کدام رفتار مدل را عوض نمی‌کنند.
+NOT_RULES_ROUND_TWO = [
+    "Future game system designs should always describe interactions with at "
+    "least three other gameplay systems (AI, economy, quests, survival, etc",
+    'Dependency awareness: "3 artifact(s) must be rebuilt" shows the '
+    "provenance graph correctly understands this is a root node",
+    "While the content is actionable for humans, a code or config worker "
+    "still has to parse prose to extract numbers",
+    "The code worker still has to parse Markdown and infer syntax",
+    "mesh.generate باید خروجی‌اش یک فایل .glb یا .fbx باشد که مستقیماً در "
+    "Unity قابل import باشد",
+    "audio.voice باید خروجی‌اش یک فایل .wav یا .mp3 باشد",
+    "وقتی mesh.generate را به mesh.spec اصلاح کنی، Lineage هم باید update شود",
+    "Which risk should be fixed first",
+    "The pipeline should ensure character differentiation",
+    "The system must refuse to generate critique for empty submissions",
+]
+
+# قواعدی که خود کاربر نوشت و کار می‌کنند
+REAL_RULES = [
+    "Never repeat content already produced in an earlier step; "
+    "reference it instead.",
+    "Match the artifact type to the capability name; state it explicitly "
+    "at the top.",
+    "Always state exact numeric values for every parameter.",
+    "Do not speculate about the cause in the reproduce step.",
+    "Every acceptance criterion must be objectively checkable.",
+    "خروجی باید با نام capability بخواند و نوعش را در خط اول بگوید.",
+    "هرگز محتوای مرحله‌ی قبل را دوباره ننویس.",
+    "The output must contain at least three concrete numeric values.",
+]
+
+
+@pytest.mark.parametrize("text", NOT_RULES)
+def test_opinions_are_not_accepted_as_rules(text):
+    why = rule_problem(text)
+    assert why, f"این نظر است، نه قاعده: {text!r}"
+    assert len(why) > 10, "دلیل رد شدن باید برای انسان قابل فهم باشد"
+
+
+@pytest.mark.parametrize("text", NOT_RULES_ROUND_TWO)
+def test_statements_about_the_system_are_not_rules(text):
+    """
+    «must» داشتن کافی نیست. «The pipeline should…» یک الزام معماری است
+    که تزریقش به prompt هیچ کاری نمی‌کند — Worker نمی‌تواند pipeline را
+    عوض کند.
+    """
+    why = rule_problem(text)
+    assert why, f"این درباره‌ی سیستم است، نه دستور به Worker: {text!r}"
+
+
+@pytest.mark.parametrize("text", REAL_RULES)
+def test_real_instructions_survive(text):
+    assert is_rule(text), f"این یک دستور واقعی است و نباید رد شود: {text!r}"
+
+
+def test_a_rule_that_is_itself_cut_off_is_rejected():
+    why = rule_problem("Always describe interactions with other systems "
+                       "(AI, economy, quests, survival, combat, etc")
+    assert why and "cut off" in why, \
+        "قاعده‌ای که خودش به سقف توکن خورده نباید تزریق شود"
+
+
+def test_the_capability_prefix_does_not_change_the_verdict():
+    assert is_rule("[design.spec] Always state exact numeric values.")
+    assert not is_rule("[spec.mesh] سند فنی عالی، ولی خروجی اشتباه capability")
+
+
+def test_praise_wrapped_in_a_command_is_still_a_rule():
+    """«خوب» داخل یک دستور واقعی نباید باعث رد شدن شود."""
+    assert is_rule("Always give exact numbers; a vague range is not good enough.")
+
+
+def test_a_fragment_ending_in_a_colon_is_rejected():
+    assert "colon" in rule_problem("The worker must produce:")
+
+
+# ─────────────────────────────────────────────────────────────
+# تقطیر نباید نظر بسازد
+# ─────────────────────────────────────────────────────────────
+
+def test_distillation_refuses_to_invent_a_rule_from_praise():
+    """
+    اگر مدل نقد برگرداند، هیچ قاعده‌ای بهتر از قاعده‌ی ساختگی است.
+    """
+    assert KnowledgeExtractor._clean_rule(
+        "Here is the rule:\n- Excellent structure, but needs refinement\n"
+        "- Overall score: 8/10") is None
+
+
+def test_distillation_keeps_a_genuine_instruction():
+    got = KnowledgeExtractor._clean_rule(
+        "Sure! Here is the rule:\n\n"
+        "**Always state the artifact type in the first line.**")
+    assert got == "Always state the artifact type in the first line."
+
+
+def test_mining_from_notes_ignores_descriptions_of_the_output():
+    notes = ["سند فنی عالی بود ولی خروجی اشتباه capability داشت.",
+             "تکرار محتوا (Duplication) زیاد است."]
+    assert KnowledgeExtractor._mine_imperative(notes) is None, \
+        "توصیفِ خروجی نباید به قاعده تبدیل شود"
+
+
+def test_mining_finds_the_users_own_instruction():
+    notes = ["نمره ۷/۱۰. ساختار خوب است.\n"
+             "خروجی باید نوع artifact را در خط اول ذکر کند.",
+             "دوباره همان مشکل. خروجی باید نوع artifact را در خط اول ذکر کند."]
+    mined = KnowledgeExtractor._mine_imperative(notes)
+    assert mined and "artifact" in mined
+
+
+# ─────────────────────────────────────────────────────────────
+# پاک‌سازی چیزی که قبلاً ذخیره شده
+# ─────────────────────────────────────────────────────────────
+
+def test_existing_opinions_are_listed_with_a_reason(tmp_path):
+    store = KnowledgeStore(tmp_path / "k.json")
+    # هر قاعده جایگاه خودش را دارد — وگرنه upsert رویشان می‌نویسد
+    for n, text in enumerate(NOT_RULES[:3]):
+        store.observe(text, "gamedev", "m1", slot=f"corrections:cap{n}")
+    store.observe(REAL_RULES[0], "gamedev", "m1", slot="corrections:design.spec")
+
+    bad = store.non_rules()
+    assert len(bad) == 3
+    assert all(b["why"] for b in bad)
+
+
+# ─────────────────────────────────────────────────────────────
+# معدن‌کاویِ شکاف — قاعده از کلمات خودِ کاربر
+# ─────────────────────────────────────────────────────────────
+# آنچه کاربر در باکس feedback می‌نویسد یک جمله نیست؛ یک نقد کامل است
+# با نمره و بخش‌بندی. سه دور تلاش برای تقطیرِ این‌ها با LLM شکست خورد.
+# ولی داخلشان یک ساختار تکرارشونده هست که مکانیکی قابل استخراج است.
+
+CRITIQUE_NOTES = [
+    "Alternative evidentiary standards: The critique tears down confidence "
+    "levels but never specifies what evidence would justify High confidence",
+    "Constructive revision framework: It dismantles confidence levels but "
+    "never specifies what evidence would justify well-established findings",
+    "Constructive revision framework: It dismantles the synthesis but never "
+    "proposes an operational definition of memory for this domain",
+    "Constructive revision framework: It dismantles confidence levels and "
+    "conflations but never specifies how to restructure the sub-questions",
+]
+
+
+def test_a_gap_repeated_across_notes_becomes_a_rule():
+    got = KnowledgeExtractor.suggest_rules(CRITIQUE_NOTES)
+    assert got, "شکافی که سه بار تکرار شده باید پیشنهاد شود"
+    top = got[0]
+    assert top["seen"] >= 2
+    assert "constructive revision framework" in top["rule"].lower()
+    assert is_rule(top["rule"]), "پیشنهاد باید خودش از فیلتر رد شود"
+
+
+def test_a_gap_seen_once_is_not_a_pattern():
+    got = KnowledgeExtractor.suggest_rules([
+        "Save-state serialization: No specification for how timers persist",
+        "Overall Score: 9/10 — best artifact so far, professional depth",
+        "Warming rates: The analysis never states the recovery rate near fires",
+    ])
+    assert not got, "یک بار دیدن الگو نیست — سکوت درست‌تر از حدس است"
+
+
+def test_suggestions_use_the_verb_from_the_complaint():
+    notes = ["The spec never specifies the retry budget for each call",
+             "It never specifies the retry budget when the queue is full"]
+    got = KnowledgeExtractor.suggest_rules(notes)
+    assert got and got[0]["rule"].startswith("Always specify"), got
+
+
+def test_a_single_note_cannot_manufacture_a_pattern():
+    assert not KnowledgeExtractor.suggest_rules(["Missing error handling"])
+
+
+def test_dropping_them_keeps_the_real_rules(tmp_path):
+    store = KnowledgeStore(tmp_path / "k.json")
+    for text in NOT_RULES:
+        store.observe(text, "gamedev", "m1", slot=f"corrections:{text[:8]}")
+    for text in REAL_RULES:
+        store.observe(text, "gamedev", "m1", slot=f"corrections:{text[:8]}")
+
+    dropped = store.drop_non_rules()
+    assert len(dropped) == len(NOT_RULES)
+    assert len(store.all()) == len(REAL_RULES)
+    assert not store.non_rules()
+
+    # و پس از بارگذاری دوباره از دیسک هم همین است
+    assert len(KnowledgeStore(tmp_path / "k.json").all()) == len(REAL_RULES)

@@ -1,0 +1,209 @@
+"""
+AI Orchestra — «آن قاعده واقعاً کاری کرد؟»
+==========================================
+شمردنِ اینکه یک قاعده ۳۴ بار وارد prompt شد، یادگیری نیست. همان‌قدر
+شبیه یادگیری است که «هرگز ناقص تمام نکن» بود و نبود.
+
+قاعده‌ی سوم: چیزی که نمی‌شود نشان داد نتیجه را عوض کرده، تزئین است.
+
+و مهم‌تر از پیدا کردن اثر: **ادعا نکردن وقتی داده کافی نیست.**
+"""
+
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from orchestra_core import (  # noqa: E402
+    Artifact, ArtifactStore, Feedback, FeedbackStore, KnowledgeStore, RuleEffect,
+)
+from orchestra_core.effect import DECORATIVE_AFTER, MIN_PER_ARM  # noqa: E402
+
+T0 = datetime(2026, 6, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def rig(tmp_path):
+    store = ArtifactStore(tmp_path / "artifacts")
+    fb = FeedbackStore(tmp_path / "fb.jsonl")
+    kn = KnowledgeStore(tmp_path / "k.json")
+    return {"store": store, "fb": fb, "kn": kn,
+            "effect": RuleEffect(kn, store, fb)}
+
+
+def _artifact(rig, capability: str, day: int, negative: bool) -> str:
+    art = rig["store"].put(Artifact(
+        type="doc", uri="", mission_id="m1", capability=capability,
+        provider="echo", cost=Decimal("0.001"), duration_ms=10,
+        created_at=T0 + timedelta(days=day),
+    ), content="x")
+    rig["fb"].add(Feedback(mission_id="m1", artifact_id=art.id,
+                           rating=-1 if negative else 1))
+    return art.id
+
+
+def _rule(rig, capability: str, day: int, uses: int = 10):
+    # متن هر قاعده باید متفاوت باشد وگرنه dedupe یکی‌شان می‌کند
+    it = rig["kn"].observe(f"Always state exact numeric values in {capability}.",
+                           "gamedev", "m1", slot=f"corrections:{capability}")
+    it.created_at = T0 + timedelta(days=day)
+    it.use_count = uses
+    rig["kn"].save()
+    return it
+
+
+# ─────────────────────────────────────────────────────────────
+# صداقت اول: بدون داده، حکم نده
+# ─────────────────────────────────────────────────────────────
+
+def test_says_it_does_not_know_with_no_feedback(rig):
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["known"] is False
+    assert "not enough rated output" in e["verdict"]
+    assert e["decorative"] is False, "ناشناخته با بی‌اثر یکی نیست"
+
+
+def test_one_sided_history_is_still_not_enough(rig):
+    """اگر فقط بعد از قاعده نظر داده شده، مقایسه‌ای وجود ندارد."""
+    for d in range(6, 6 + MIN_PER_ARM + 2):
+        _artifact(rig, "design.spec", day=d, negative=False)
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["known"] is False
+    assert e["before"]["n"] == 0
+
+
+def test_the_verdict_says_what_would_settle_it(rig):
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert "design.spec" in e["verdict"], "باید بگوید کجا نظر بدهم"
+
+
+# ─────────────────────────────────────────────────────────────
+# وقتی داده هست
+# ─────────────────────────────────────────────────────────────
+
+def test_a_rule_that_helped_is_visible(rig):
+    for d in range(0, 4):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    for d in range(6, 10):
+        _artifact(rig, "design.spec", day=d, negative=False)
+
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["known"] is True
+    assert e["delta"] == -1.0
+    assert "100% to 0%" in e["verdict"]
+    assert e["decorative"] is False
+
+
+def test_a_rule_that_changed_nothing_is_called_decorative(rig):
+    for d in list(range(0, 4)) + list(range(6, 10)):
+        _artifact(rig, "design.spec", day=d, negative=True)
+
+    e = rig["effect"].for_rule(
+        _rule(rig, "design.spec", day=5, uses=DECORATIVE_AFTER))
+    assert e["known"] is True
+    assert e["delta"] == 0.0
+    assert e["decorative"] is True
+    assert "no measurable change" in e["verdict"]
+    assert str(DECORATIVE_AFTER) in e["verdict"], "باید بگوید چند بار تزریق شد"
+
+
+def test_a_rarely_used_rule_is_not_called_decorative(rig):
+    """قاعده‌ای که تازه ساخته شده هنوز فرصت نداشته."""
+    for d in list(range(0, 4)) + list(range(6, 10)):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5, uses=1))
+    assert e["known"] is True and e["decorative"] is False
+
+
+def test_a_rule_that_made_things_worse_is_not_hidden(rig):
+    for d in range(0, 4):
+        _artifact(rig, "design.spec", day=d, negative=False)
+    for d in range(6, 10):
+        _artifact(rig, "design.spec", day=d, negative=True)
+
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["delta"] == 1.0
+    assert "not helping" in e["verdict"]
+
+
+# ─────────────────────────────────────────────────────────────
+# فقط مرحله‌ی خودش
+# ─────────────────────────────────────────────────────────────
+
+def test_only_the_step_the_rule_targets_is_counted(rig):
+    for d in range(0, 4):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    for d in range(6, 10):
+        _artifact(rig, "design.spec", day=d, negative=False)
+    # نویز از یک مرحله‌ی دیگر که ربطی به این قاعده ندارد
+    for d in range(6, 12):
+        _artifact(rig, "analysis.risk", day=d, negative=True)
+
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["after"]["n"] == 4, "خروجی مرحله‌ی دیگر نباید شمرده شود"
+    assert e["delta"] == -1.0
+
+
+def test_a_global_rule_looks_at_everything(rig):
+    for d in range(0, 4):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    for d in range(6, 10):
+        _artifact(rig, "analysis.risk", day=d, negative=False)
+
+    it = rig["kn"].observe("Always state the artifact type first.", "gamedev",
+                           "m1")
+    it.created_at = T0 + timedelta(days=5)
+    it.use_count = 20
+    rig["kn"].save()
+
+    e = rig["effect"].for_rule(it)
+    assert e["capability"] == "every step"
+    assert e["known"] is True and e["before"]["n"] == 4 and e["after"]["n"] == 4
+
+
+# ─────────────────────────────────────────────────────────────
+# گزارش
+# ─────────────────────────────────────────────────────────────
+
+def test_the_summary_refuses_to_claim_causation(rig):
+    s = rig["effect"].summary()
+    assert "not a controlled experiment" in s["note"], \
+        "قبل/بعد علیت نیست و سیستم نباید وانمود کند"
+
+
+def test_decorative_rules_are_listed_separately(rig):
+    for d in list(range(0, 4)) + list(range(6, 10)):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    _rule(rig, "design.spec", day=5, uses=DECORATIVE_AFTER)
+
+    assert len(rig["effect"].decorative()) == 1
+    assert rig["effect"].summary()["decorative"] == 1
+
+
+def test_measured_and_unmeasured_are_counted_apart(rig):
+    for d in list(range(0, 4)) + list(range(6, 10)):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    _rule(rig, "design.spec", day=5)
+    _rule(rig, "analysis.risk", day=5)     # هیچ نظری روی این مرحله نیست
+
+    s = rig["effect"].summary()
+    assert s["rules"] == 2 and s["measured"] == 1
+
+
+def test_a_mixed_rating_counts_as_negative(rig):
+    """اگر بعداً نظرت عوض شد و 👎 دادی، همان می‌ماند."""
+    for d in range(0, 4):
+        _artifact(rig, "design.spec", day=d, negative=True)
+    aid = _artifact(rig, "design.spec", day=6, negative=False)
+    rig["fb"].add(Feedback(mission_id="m1", artifact_id=aid, rating=-1))
+    for d in range(7, 10):
+        _artifact(rig, "design.spec", day=d, negative=True)
+
+    e = rig["effect"].for_rule(_rule(rig, "design.spec", day=5))
+    assert e["after"]["negative"] == 4
